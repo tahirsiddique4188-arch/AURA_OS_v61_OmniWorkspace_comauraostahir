@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AURA OS</string>
+    <string name="accessibility_service_label">AURA OS Autonomous Engine</string>
+    <string name="accessibility_service_description">Allows AURA OS to observe screen elements, tap, type, scroll, and execute multi-step autonomous tasks hands-free across any app.</string>
+    <string name="notification_listener_label">AURA OS Notification Sense</string>
+</resources>

@@ -1,0 +1,233 @@
+name: Titan Forge v4.3 Dual Cloud APK (Flutter + Native Android)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Detect Project Engine & Build Mode
+        id: prep
+        run: |
+          MODE="debug"
+          if [ -f ".titan_build_mode" ]; then
+            MODE="$(tr -d '[:space:]' < .titan_build_mode)"
+          fi
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          if [ -f "pubspec.yaml" ] && [ -d "android" ]; then
+            echo "engine=flutter" >> "$GITHUB_OUTPUT"
+          else
+            echo "engine=android" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------------- FLUTTER ENGINE ----------------
+      - name: Set up JDK 17 (Flutter)
+        if: steps.prep.outputs.engine == 'flutter'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Flutter Stable
+        if: steps.prep.outputs.engine == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Flutter Dependencies & Analysis
+        if: steps.prep.outputs.engine == 'flutter'
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos || true
+
+      - name: Build Flutter Debug APK
+        if: steps.prep.outputs.engine == 'flutter' && steps.prep.outputs.mode != 'release'
+        run: flutter build apk --debug --android-skip-build-dependency-validation
+
+      - name: Build & Sign Flutter Release APK
+        if: steps.prep.outputs.engine == 'flutter' && steps.prep.outputs.mode == 'release'
+        env:
+          TITAN_KEYSTORE_B64: ${{ secrets.TITAN_KEYSTORE_B64 }}
+          GH_REPO_FULL: ${{ github.repository }}
+          GH_RUN_NUM: ${{ github.run_number }}
+          GH_SHA_SHORT: ${{ github.sha }}
+        run: |
+          flutter build apk --release --android-skip-build-dependency-validation
+          RAW_APK="$(find build/app/outputs/flutter-apk -type f -name 'app-release.apk' | head -n 1)"
+          if [ -z "$RAW_APK" ]; then
+            echo "No Flutter release APK found!"
+            exit 1
+          fi
+          mkdir -p titan_release_out
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
+          if [ -n "$TITAN_KEYSTORE_B64" ]; then
+            printf "%s" "$TITAN_KEYSTORE_B64" | base64 -d > titan_release.p12
+            KS_FILE="titan_release.p12"
+            KS_TYPE="PKCS12"
+          else
+            keytool -genkeypair -v \
+              -keystore titan_release.jks \
+              -alias titan_key \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass titan1234 -keypass titan1234 \
+              -dname "CN=TitanForge, OU=Mobile, O=DeveloperTahir, L=Kolkata, S=WB, C=IN"
+            KS_FILE="titan_release.jks"
+            KS_TYPE="JKS"
+          fi
+          "${BUILD_TOOLS}/zipalign" -v -p 4 "$RAW_APK" titan_release_out/aligned.apk
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-type "$KS_TYPE" \
+            --ks-key-alias titan_key \
+            --ks-pass pass:titan1234 \
+            --key-pass pass:titan1234 \
+            --out titan_release_out/app-release-signed.apk \
+            titan_release_out/aligned.apk
+          rm -f titan_release_out/aligned.apk titan_release.jks titan_release.p12
+
+          PVER="$(grep -E '^version:' pubspec.yaml | head -n 1 | awk '{print $2}' | tr -d '\r' || true)"
+          VNAME="${PVER%%+*}"
+          VCODE="${PVER##*+}"
+          VNAME="${VNAME:-1.0.0}"
+          [[ "$VCODE" =~ ^[0-9]+$ ]] || VCODE="$GH_RUN_NUM"
+          BUILD_STAMP="${GH_RUN_NUM}-${GH_SHA_SHORT:0:7}"
+
+          jq -n \
+            --argjson vc "$VCODE" \
+            --argjson rn "$GH_RUN_NUM" \
+            --arg vn "$VNAME" \
+            --arg bs "$BUILD_STAMP" \
+            --arg url "https://github.com/${GH_REPO_FULL}/releases/download/latest/app-release-signed.apk" \
+            --arg notes "Flutter release v${VNAME} (#${GH_RUN_NUM}) ready." \
+            '{versionCode: $vc, versionName: $vn, runNumber: $rn, buildStamp: $bs, apkUrl: $url, notes: $notes, forceUpdate: false}' \
+            > titan_release_out/update.json
+
+      # ---------------- NATIVE ANDROID ENGINE ----------------
+      - name: Set up JDK 21 (Native Android)
+        if: steps.prep.outputs.engine == 'android'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Accept Android SDK Licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Build Native Debug APK
+        if: steps.prep.outputs.engine == 'android' && steps.prep.outputs.mode != 'release'
+        run: ${{ steps.prep.outputs.cmd }} assembleDebug -PTITAN_UPDATE_REPO="${{ github.repository }}" --no-daemon
+
+      - name: Build & Sign Native Release APK
+        if: steps.prep.outputs.engine == 'android' && steps.prep.outputs.mode == 'release'
+        env:
+          TITAN_KEYSTORE_B64: ${{ secrets.TITAN_KEYSTORE_B64 }}
+          GH_REPO_FULL: ${{ github.repository }}
+          GH_RUN_NUM: ${{ github.run_number }}
+          GH_SHA_SHORT: ${{ github.sha }}
+        run: |
+          ${{ steps.prep.outputs.cmd }} assembleRelease -PTITAN_UPDATE_REPO="$GH_REPO_FULL" --no-daemon
+          RAW_APK="$(find app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)"
+          if [ -z "$RAW_APK" ]; then
+            echo "No release APK found!"
+            exit 1
+          fi
+          mkdir -p titan_release_out
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
+          if [ -n "$TITAN_KEYSTORE_B64" ]; then
+            printf "%s" "$TITAN_KEYSTORE_B64" | base64 -d > titan_release.p12
+            KS_FILE="titan_release.p12"
+            KS_TYPE="PKCS12"
+          else
+            keytool -genkeypair -v \
+              -keystore titan_release.jks \
+              -alias titan_key \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass titan1234 -keypass titan1234 \
+              -dname "CN=TitanForge, OU=Mobile, O=DeveloperTahir, L=Kolkata, S=WB, C=IN"
+            KS_FILE="titan_release.jks"
+            KS_TYPE="JKS"
+          fi
+          "${BUILD_TOOLS}/zipalign" -v -p 4 "$RAW_APK" titan_release_out/aligned.apk
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-type "$KS_TYPE" \
+            --ks-key-alias titan_key \
+            --ks-pass pass:titan1234 \
+            --key-pass pass:titan1234 \
+            --out titan_release_out/app-release-signed.apk \
+            titan_release_out/aligned.apk
+          rm -f titan_release_out/aligned.apk titan_release.jks titan_release.p12
+
+          GFILE="app/build.gradle.kts"
+          [ -f "$GFILE" ] || GFILE="app/build.gradle"
+          VCODE="$(grep -E 'versionCode' "$GFILE" | head -n 1 | grep -oE '[0-9]+' | head -n 1 || true)"
+          VNAME="$(grep -E 'versionName' "$GFILE" | head -n 1 | sed -E 's/.*["'\'']([^"'\'']+)["'\''].*/\1/' || true)"
+          VCODE="${VCODE:-$GH_RUN_NUM}"
+          VNAME="${VNAME:-1.0}"
+          BUILD_STAMP="${GH_RUN_NUM}-${GH_SHA_SHORT:0:7}"
+
+          jq -n \
+            --argjson vc "$VCODE" \
+            --argjson rn "$GH_RUN_NUM" \
+            --arg vn "$VNAME" \
+            --arg bs "$BUILD_STAMP" \
+            --arg url "https://github.com/${GH_REPO_FULL}/releases/download/latest/app-release-signed.apk" \
+            --arg notes "New build v${VNAME} (#${GH_RUN_NUM}) is ready." \
+            '{versionCode: $vc, versionName: $vn, runNumber: $rn, buildStamp: $bs, apkUrl: $url, notes: $notes, forceUpdate: false}' \
+            > titan_release_out/update.json
+
+      - name: Publish Release to GitHub Releases (latest)
+        if: steps.prep.outputs.mode == 'release'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest titan_release_out/app-release-signed.apk titan_release_out/update.json --clobber
+          else
+            gh release create latest titan_release_out/app-release-signed.apk titan_release_out/update.json \
+              --title "Latest Release" \
+              --notes "Auto-published by Titan Forge v4.2."
+          fi
+
+      - name: Upload Flutter Debug APK
+        if: steps.prep.outputs.engine == 'flutter' && steps.prep.outputs.mode != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: titan-forge-apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Native Debug APK
+        if: steps.prep.outputs.engine == 'android' && steps.prep.outputs.mode != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: titan-forge-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload Signed Release APK
+        if: steps.prep.outputs.mode == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: titan-forge-apk
+          path: titan_release_out/app-release-signed.apk
+          if-no-files-found: error

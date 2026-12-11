@@ -1,0 +1,6 @@
+-keepattributes Signature
+-keepattributes *Annotation*
+-keep class com.auraos.tahir.swarm.** { *; }
+-keep class com.auraos.tahir.config.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
