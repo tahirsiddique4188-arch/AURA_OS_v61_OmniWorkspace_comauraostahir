@@ -1,3 +1,4 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 package com.auraos.tahir.swarm
 
 import android.content.Context
@@ -634,6 +635,7 @@ class SwarmOrchestrator(
                         .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
                     try {
+                        var rotatedKey = false
                         httpClient.newCall(req).execute().use { resp ->
                             val text = resp.body?.string().orEmpty()
                             if (resp.isSuccessful && text.isNotBlank()) {
@@ -643,13 +645,14 @@ class SwarmOrchestrator(
                                 val nextKey = GeminiKeyPool.rotateOnError(settings, currentKey)
                                 if (nextKey != null) {
                                     currentKey = nextKey
-                                    continue
+                                    rotatedKey = true
                                 }
                             }
-                            if (resp.code != 404 && resp.code != 400 && resp.code != 429 && resp.code != 503 && !settings.autoFallback) {
+                            if (!rotatedKey && resp.code != 404 && resp.code != 400 && resp.code != 429 && resp.code != 503 && !settings.autoFallback) {
                                 return@withContext runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
                             }
                         }
+                        if (rotatedKey) continue
                     } catch (_: Exception) {
                     }
                     break
